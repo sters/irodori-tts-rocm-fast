@@ -15,12 +15,12 @@
 ```
 | | upstream | patched |
 | --- | --- | --- |
-| model load | 15.0 s | 13.5 s |
-| first run (compiles kernels) | 14.86 s | 2.87 s |
-| first sentence ready | 11.98 s | 0.14 s |
-| whole text ready | 11.98 s | 1.27 s |
+| model load | 15.6 s | 9.6 s |
+| first run (compiles kernels) | 18.63 s | 7.58 s |
+| first sentence ready | 15.40 s | 0.10 s |
+| whole text ready | 15.40 s | 0.98 s |
 | generations | 1 | 10 |
-| length of the audio | 60.0 s | 61.1 s |
+| length of the audio | 73.2 s | 61.1 s |
 ```
 
 このときの音声が [samples](samples/) にあります。
@@ -35,8 +35,8 @@
 
 ```
 10 sentences
-first run (compiles the GPU kernels): 61.1 s of speech, first sentence after 1.70 s, all after 2.89 s
-second run: 61.1 s of speech, first sentence after 0.13 s, all after 1.29 s
+first run (compiles the GPU kernels): 61.1 s of speech, first sentence after 2.81 s, all after 3.80 s
+second run: 61.1 s of speech, first sentence after 0.11 s, all after 1.05 s
 wrote out.wav
 ```
 
@@ -51,9 +51,17 @@ wrote out.wav
 ```
 
 ```
-run 1: 10 piece(s), 61.1 s of audio, first piece in 1.50 s, all in 2.65 s -> out.ogg
-run 2: 10 piece(s), 61.1 s of audio, first piece in 0.12 s, all in 1.28 s -> out.ogg
-run 3: 10 piece(s), 61.1 s of audio, first piece in 0.12 s, all in 1.22 s -> out.ogg
+run 1: 10 piece(s), 61.1 s of audio, first piece in 2.86 s, all in 4.02 s -> out.ogg
+run 2: 10 piece(s), 61.1 s of audio, first piece in 0.11 s, all in 1.15 s -> out.ogg
+run 3: 10 piece(s), 61.1 s of audio, first piece in 0.12 s, all in 1.16 s -> out.ogg
 ```
 
-`--no-split` を付けると、文章を1回で生成します。この文章は60秒を超えるので、60秒に詰め込まれます。
+`--no-split` を付けると、文章を1回で生成します。60秒を超える文章は Irodori-TTS が分けますが、全部できるまで音声は返りません。
+
+## カーネルを確かめる
+
+Triton のカーネルの結果を、PyTorch の計算と比べます。
+
+```powershell
+<Irodori-TTS>\.venv\Scripts\python.exe -m unittest discover tests
+```

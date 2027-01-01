@@ -2,45 +2,56 @@
 
 Call ``apply()`` before building an ``InferenceRuntime``, then ``use_decoder()`` on the runtime
 for a distilled decoder. ``split_speech()`` cuts a long text into sentences to speak one by one.
+``stay_awake()`` is for programs that stay loaded between requests.
 """
 
-from .decoder import use_decoder
+from .awake import stay_awake
 from .split import split_speech
 
-__all__ = ["apply", "split_speech", "use_decoder"]
+__all__ = ["apply", "split_speech", "stay_awake", "use_decoder"]
 
 _applied = False
 
 
-def apply(*, pdd_steps=None, ck_attention=True, triton=True):
+def use_decoder(runtime, directory, on_gpu=True):
+    """Puts the codec's own decoder (``directory`` None) or a distilled one in place in ``runtime``.
+
+    Each directory is loaded once per runtime.
+    """
+    # Not at the top: the command line has to set up its imports before torch is one of them.
+    from . import decoder
+
+    decoder.use_decoder(runtime, directory, on_gpu)
+
+
+def apply(*, pdd_steps=None, ck_attention=True, triton=True, watermark=True):
     """Patches Irodori-TTS in this process. Call it once, before building a runtime.
 
-    - Always: the tail-silence search scores every window at once instead of syncing the GPU
-      per frame, and the text, caption and reference encoders reuse their output for an input
-      they have seen (both give the same result as upstream).
+    - Always: a runtime loads faster, from the files that are already downloaded, and the text,
+      caption and reference encoders reuse their output for an input they have seen.
     - ``pdd_steps``: load and sample dena-ai/Irodori-TTS-v5-Small-PDD-{2,4}step; the process
       then loads PDD checkpoints of that step count only.
-    - ``ck_attention``: the DiT's attention through comfy-kitchen's INT8 kernel (needs
-      comfy-kitchen).
-    - ``triton``: RMSNorm and AdaLN's normalization as one Triton pass each (needs triton; the
-      distilled decoder uses Triton whenever it is installed).
+    - ``triton``: sample a PDD checkpoint with fused Triton kernels where they fit (needs triton;
+      one candidate, bf16, no LoRA; the distilled decoder uses Triton whenever it is installed).
+    - ``ck_attention``: the DiT's attention everywhere else through comfy-kitchen's INT8 kernel
+      (needs comfy-kitchen).
+    - ``watermark``: False leaves out the SilentCipher watermark and does not load its model.
     """
     global _applied
     if _applied:
         raise RuntimeError("apply() has already patched this process")
+    from importlib.util import find_spec
+
     import irodori_tts.encoders
-    import irodori_tts.inference_runtime
 
-    from .kernels import use_triton_norms
-    from .patches import find_flattening_point, remember, use_ck_attention, use_pdd
+    from .loading import use_fast_loading
+    from .patches import remember, use_ck_attention, use_pdd
 
-    irodori_tts.inference_runtime.find_flattening_point = find_flattening_point
+    use_fast_loading(watermark)
     remember(irodori_tts.encoders.PretrainedConditionProjector)
     remember(irodori_tts.encoders.LatentEncoder)
     if pdd_steps:
-        use_pdd(pdd_steps)
+        use_pdd(pdd_steps, fused=triton and find_spec("triton") is not None)
     if ck_attention:
         use_ck_attention()
-    if triton:
-        use_triton_norms()
     _applied = True

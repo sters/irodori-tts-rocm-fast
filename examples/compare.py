@@ -43,7 +43,7 @@ def run_side():
 
     patched = args.side == "patched"
     if patched:
-        irodori_tts_rocm_fast.apply(pdd_steps=args.pdd_steps)
+        irodori_tts_rocm_fast.apply(pdd_steps=args.pdd_steps, watermark=False)
     else:
         use_pdd(args.pdd_steps)
     started = time.perf_counter()

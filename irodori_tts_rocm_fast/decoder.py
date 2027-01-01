@@ -4,9 +4,9 @@ import json
 import os
 
 import torch
-from safetensors.torch import load_file
 
-from .kernels import snake
+from . import weights
+from .kernels import snake, speed_up
 
 # The distilled decoder, as its model card defines it. Its weights include the projection from
 # the latent (the codec's quantizer.out_proj).
@@ -64,9 +64,9 @@ class DistilledDecoder(torch.nn.Module):
 class OnDevice(torch.nn.Module):
     """Runs a module on another device and dtype, and gives its output back where its input was.
 
-    Its convolutions use PyTorch's own kernels rather than MIOpen's: MIOpen searches again for
-    every new length, which every request of a TTS has, and its first search in a process takes
-    seconds.
+    Convolutions that are left to PyTorch use its own kernels rather than MIOpen's: MIOpen searches
+    again for every new length, which every request of a TTS has, and its first search in a process
+    takes seconds.
     """
 
     def __init__(self, module, device, dtype):
@@ -75,7 +75,9 @@ class OnDevice(torch.nn.Module):
 
     def forward(self, x):
         with torch.backends.cudnn.flags(enabled=False):
-            return self.module(x.to(self.device, self.dtype)).to(x.device, x.dtype)
+            # One at a time, as speed_up() needs it.
+            out = torch.cat([self.module(one) for one in x.to(self.device, self.dtype).split(1)])
+        return out.to(x.device, x.dtype)
 
 
 def load_decoder(directory, codec, device, on_gpu=True):
@@ -87,19 +89,16 @@ def load_decoder(directory, codec, device, on_gpu=True):
         config = json.load(f)
     if config.get("sample_rate") != codec.sample_rate:
         raise ValueError(f"{directory} outputs {config.get('sample_rate')} Hz; the runtime needs {codec.sample_rate} Hz")
-    decoder = DistilledDecoder(**config)
-    decoder.load_state_dict(load_file(os.path.join(directory, "model.safetensors")))
+    with torch.device("meta"):
+        decoder = DistilledDecoder(**config)
+    fast = on_gpu and device.type == "cuda"
+    place = (device, torch.bfloat16) if fast else (codec.device, codec.dtype)
+    decoder.load_state_dict(weights.load(os.path.join(directory, "model.safetensors"), *place), assign=True)
     decoder = decoder.eval().requires_grad_(False)
-    if on_gpu and device.type == "cuda":
-        return OnDevice(decoder, device, torch.bfloat16)
-    return decoder.to(codec.device, codec.dtype)
+    return OnDevice(speed_up(decoder), *place) if fast else decoder
 
 
 def use_decoder(runtime, directory, on_gpu=True):
-    """Puts the codec's own decoder (``directory`` None) or a distilled one in place in ``runtime``.
-
-    Each directory is loaded once per runtime.
-    """
     model = runtime.codec.model
     if not hasattr(runtime, "rocm_fast_decoders"):
         runtime.rocm_fast_decoders = {None: (model.quantizer.out_proj, model.decoder)}
