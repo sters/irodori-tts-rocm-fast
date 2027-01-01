@@ -26,12 +26,11 @@ parser.add_argument("--text", default=str(Path(__file__).with_name("long.txt")))
 parser.add_argument("--out", default="out.wav")
 args = parser.parse_args()
 
-irodori_tts_rocm_fast.apply(pdd_steps=2)
+irodori_tts_rocm_fast.apply(pdd_steps=2, watermark=False)
 runtime = InferenceRuntime.from_key(
     RuntimeKey(checkpoint=args.checkpoint, model_device="cuda", codec_device="cpu", model_precision="bf16")
 )
 irodori_tts_rocm_fast.use_decoder(runtime, args.decoder)
-runtime.watermarker.model = None
 
 pieces = irodori_tts_rocm_fast.split_speech(Path(args.text).read_text(encoding="utf-8").strip())
 print(f"{len(pieces)} sentences")

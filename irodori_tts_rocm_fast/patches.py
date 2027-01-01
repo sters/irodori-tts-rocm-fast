@@ -1,19 +1,25 @@
 """Patches to Irodori-TTS's runtime. Each replaces a module global or a method once."""
 
+import functools
 import math
 
 import torch
 
 
-def use_pdd(steps):
+def use_pdd(steps, fused=False):
     """Lets the runtime load and sample dena-ai/Irodori-TTS-v5-Small-PDD-{steps}step.
 
     Their output layer has one velocity head per step and they use their own sampler, with the
     guidance distilled into the weights (so --num-steps and --cfg-* do nothing). Once applied the
     process loads PDD checkpoints of that step count only.
+
+    ``fused``: a single candidate in bf16 is sampled with the kernels of sampler.py (needs triton).
     """
     import irodori_tts.checkpoint
     import irodori_tts.generation
+
+    if fused:
+        from .sampler import Sampler
 
     class PDDModel(irodori_tts.checkpoint.TextToLatentRFDiT):
         def __init__(self, *args, **kwargs):
@@ -29,6 +35,11 @@ def use_pdd(steps):
     @torch.inference_mode()
     def sample_pdd(model, conditions, latent_mask, *, initial_noise, use_context_kv_cache=True, **_):
         x = initial_noise.float()
+        if fused and Sampler.fits(model, latent_mask):
+            sampler = Sampler(model, conditions, latent_mask, schedule)
+            for i in range(steps):
+                x = x + (schedule[i + 1] - schedule[i]).item() * sampler.velocity(x, i).float()
+            return x.to(model.dtype)
         context = model.project_context(conditions) if use_context_kv_cache else None
         times = schedule.to(x.device)
         for i in range(steps):
@@ -49,17 +60,23 @@ def use_ck_attention():
     PyTorch has no fused kernel for a masked attention on Radeon gfx1151, so SDPA falls back to
     its math path, which is most of the sampling time.
     """
-    import comfy_kitchen
     import irodori_tts.model
 
-    if not comfy_kitchen.int8_attention_is_available():
-        raise RuntimeError("comfy-kitchen's INT8 attention is not available on this GPU")
     functional = torch.nn.functional
+
+    # Importing it takes a while, and what sampler.py samples never needs it.
+    @functools.cache
+    def int8_attention():
+        import comfy_kitchen
+
+        if not comfy_kitchen.int8_attention_is_available():
+            raise RuntimeError("comfy-kitchen's INT8 attention is not available on this GPU")
+        return comfy_kitchen.int8_attention
 
     def attention(q, k, v, attn_mask=None, **kwargs):
         if kwargs:
             return functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, **kwargs)
-        return comfy_kitchen.int8_attention(q, k, v, attn_mask=attn_mask)
+        return int8_attention()(q, k, v, attn_mask=attn_mask)
 
     class Functional:
         scaled_dot_product_attention = staticmethod(attention)
@@ -69,26 +86,6 @@ def use_ck_attention():
 
     # Only the DiT's joint attention calls SDPA through this module.
     irodori_tts.model.F = Functional()
-
-
-def find_flattening_point(latent, target_value=0.0, window_size=20, std_threshold=0.05, mean_threshold=0.1):
-    """audio_io.find_flattening_point with every window scored at once.
-
-    Upstream tests one window per Python iteration; on a GPU latent every test is a device
-    sync, about 1 500 of them for a minute of speech. Same windows, same answer.
-    """
-    if latent.ndim != 2:
-        raise ValueError(f"Expected latent shape (T, D), got {tuple(latent.shape)}")
-    total_frames = int(latent.shape[0])
-    if total_frames <= 0 or window_size <= 0:
-        return total_frames
-    pad = torch.zeros((window_size, latent.shape[1]), device=latent.device, dtype=latent.dtype)
-    windows = torch.cat([latent, pad], dim=0).unfold(0, window_size, 1)[:total_frames]
-    flat = (windows.std(dim=(1, 2), unbiased=False) < std_threshold) & (
-        (windows.mean(dim=(1, 2)) - target_value).abs() < mean_threshold
-    )
-    hits = flat.nonzero()
-    return int(hits[0, 0]) if len(hits) else total_frames
 
 
 def remember(cls, size=16):

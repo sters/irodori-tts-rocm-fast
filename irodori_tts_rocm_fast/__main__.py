@@ -29,28 +29,32 @@ def main(argv=None):
     ours.add_argument("--codec-decoder", metavar="DIR", help="a w384-48k / w768-48k folder of the distilled decoder")
     ours.add_argument("--cpu-decoder", action="store_true", help="run the distilled decoder where the codec runs")
     ours.add_argument("--no-ck-attention", action="store_true", help="keep PyTorch's attention")
-    ours.add_argument("--no-triton", action="store_true", help="keep PyTorch's RMSNorm and AdaLN")
+    ours.add_argument("--no-triton", action="store_true", help="sample without the fused Triton kernels")
+    ours.add_argument("--no-import-cache", action="store_true", help="import the usual way, and write nothing to the venv")
     ours.add_argument("--no-watermark", action="store_true", help="skip the SilentCipher watermark")
     ours.add_argument("--no-split", action="store_true", help="speak the whole text in one generation")
     ours.add_argument("--repeat", type=int, default=1, help="generate N times, to see the speed with the model loaded")
     opts, rest = ours.parse_known_args(argv)
 
-    import irodori_tts
+    from . import apply, fast_imports, split_speech, use_decoder
 
-    # infer.py is at the top of the Irodori-TTS checkout, next to the package.
-    sys.path.insert(0, str(Path(irodori_tts.__file__).resolve().parents[1]))
-    import infer
-    import numpy
-    from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
+    if not opts.no_import_cache:
+        fast_imports.install()
+    with fast_imports.without_gc():
+        import irodori_tts
 
-    from . import apply, split_speech, use_decoder
+        # infer.py is at the top of the Irodori-TTS checkout, next to the package.
+        sys.path.insert(0, str(Path(irodori_tts.__file__).resolve().parents[1]))
+        import infer
+        import numpy
+        from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
 
     if "-h" in rest or "--help" in rest:
         ours.print_help()
         print()
         infer.build_parser().print_help()
         return
-    apply(pdd_steps=opts.pdd_steps, ck_attention=not opts.no_ck_attention, triton=not opts.no_triton)
+    apply(pdd_steps=opts.pdd_steps, ck_attention=not opts.no_ck_attention, triton=not opts.no_triton, watermark=not opts.no_watermark)
     args = infer.build_parser().parse_args(rest)
     if args.speaker_kv_scale is None:
         args.speaker_kv_min_t = None
@@ -58,8 +62,6 @@ def main(argv=None):
     runtime = InferenceRuntime.from_key(key)
     if opts.codec_decoder:
         use_decoder(runtime, opts.codec_decoder, on_gpu=not opts.cpu_decoder)
-    if opts.no_watermark:
-        runtime.watermarker.model = None
 
     # A fixed length is for the whole text, so it is not split.
     whole = opts.no_split or args.seconds is not None
@@ -83,6 +85,8 @@ def main(argv=None):
             f"run {run + 1}: {len(pieces)} piece(s), {len(joined) / result.sample_rate:.1f} s of audio, "
             f"first piece in {first:.2f} s, all in {total:.2f} s -> {args.output_wav}"
         )
+    if not opts.no_import_cache:
+        fast_imports.save()
 
 
 if __name__ == "__main__":

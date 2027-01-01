@@ -1,6 +1,9 @@
-"""Triton kernels for the pieces PyTorch runs as chains of small launches."""
+"""Triton kernels for the distilled decoder. Without Triton it runs on PyTorch's own layers."""
+
+import functools
 
 import torch
+from torch import nn
 
 try:
     import triton
@@ -21,19 +24,21 @@ if triton is not None:
         tl.store(out_ptr + row * length + t, (x + s * s / (alpha + 1e-9)).to(out_ptr.dtype.element_ty), mask=live)
 
     @triton.jit
-    def _norm_kernel(x_ptr, w_ptr, shift_ptr, out_ptr, N, weight_rows, per, eps,
-                     BLOCK: tl.constexpr, MODULATED: tl.constexpr):
-        row = tl.program_id(0)
-        cols = tl.arange(0, BLOCK)
-        live = cols < N
-        x = tl.load(x_ptr + row * N + cols, mask=live, other=0.0).to(tl.float32)
-        y = x * tl.rsqrt(tl.sum(x * x, axis=0) / N + eps)
-        if MODULATED:
-            at = (row // per) * N + cols
-            y = y * tl.load(w_ptr + at, mask=live).to(tl.float32) + tl.load(shift_ptr + at, mask=live).to(tl.float32)
-        else:
-            y = y * tl.load(w_ptr + (row % weight_rows) * N + cols, mask=live).to(tl.float32)
-        tl.store(out_ptr + row * N + cols, y.to(out_ptr.dtype.element_ty), mask=live)
+    def _conv1d_kernel(
+        x, weight, bias, y, IN, OUT, C, O, padding, dilation,
+        K: tl.constexpr, T: tl.constexpr, CHANNELS: tl.constexpr, FILTERS: tl.constexpr,
+    ):
+        t = tl.program_id(0) * T + tl.arange(0, T)
+        o = (tl.program_id(1) * FILTERS + tl.arange(0, FILTERS))[:, None]
+        total = tl.load(bias + o, mask=o < O, other=0.0).to(tl.float32) + tl.zeros([FILTERS, T], tl.float32)
+        for first in range(0, C, CHANNELS):
+            c = first + tl.arange(0, CHANNELS)
+            for k in tl.static_range(K):
+                at = (t + k * dilation - padding)[None, :]
+                samples = tl.load(x + c[:, None] * IN + at, mask=(at >= 0) & (at < IN) & (c[:, None] < C), other=0.0)
+                weights = tl.load(weight + (o * C + c[None, :]) * K + k, mask=(o < O) & (c[None, :] < C), other=0.0)
+                total += tl.dot(weights, samples, out_dtype=tl.float32)
+        tl.store(y + o * OUT + t[None, :], total.to(y.dtype.element_ty), mask=(o < O) & (t[None, :] < OUT))
 
 
 def snake(x, alpha):
@@ -49,51 +54,46 @@ def snake(x, alpha):
     return out
 
 
-def use_triton_norms():
-    """Irodori-TTS's RMSNorm and the normalization inside LowRankAdaLN as one Triton pass each.
+def convolve(x, weight, bias, padding, dilation):
+    filters, channels, k = weight.shape
+    length = x.shape[-1]
+    out = length + 2 * padding - dilation * (k - 1)
+    y = x.new_empty(1, filters, out)
+    bias = x.new_zeros(filters) if bias is None else bias
+    size = {"K": k, "T": 64, "CHANNELS": 16, "FILTERS": 64}
+    grid = (triton.cdiv(out, size["T"]), triton.cdiv(filters, size["FILTERS"]))
+    _conv1d_kernel[grid](
+        x.contiguous(), weight.contiguous(), bias, y, length, out, channels, filters, padding, dilation, **size, num_stages=1
+    )
+    return y
 
-    The arithmetic stays upstream's float32; AdaLN's ``1 + scale`` is still formed in the
-    condition's own dtype before the kernel reads it. Inputs the kernel does not take (not
-    contiguous, not on the GPU, another shape) go to the original code.
-    """
+
+def conv1d(conv, x):
+    return convolve(x, conv.weight, conv.bias, conv.padding[0], conv.dilation[0])
+
+
+def conv_transpose1d(conv, x):
+    """With a kernel of two strides, each stride of the output comes from two samples of the input: a
+    filter for each of its places."""
+    stride, padding = conv.stride[0], conv.padding[0]
+    channels, filters, _ = conv.weight.shape
+    weight = conv.weight.view(channels, filters, 2, stride).flip(2).permute(1, 3, 0, 2).flatten(0, 1)
+    y = convolve(x, weight, conv.bias.repeat_interleave(stride), 1, 1)
+    return y.view(filters, stride, -1).transpose(1, 2).reshape(1, filters, -1)[..., padding : -padding or None]
+
+
+def speed_up(decoder):
+    """Runs the convolutions of ``decoder`` through Triton. It must be on the GPU in bf16 and gets one signal at a time."""
     if triton is None:
-        return
-    import irodori_tts.layers as layers
-
-    silu = torch.nn.functional.silu
-
-    def launch(x, weight, shift, weight_rows, per, eps):
-        n = x.shape[-1]
-        out = torch.empty_like(x)
-        block = triton.next_power_of_2(n)
-        _norm_kernel[(x.numel() // n,)](
-            x, weight, weight if shift is None else shift, out, n, weight_rows, per, eps,
-            BLOCK=block, MODULATED=shift is not None, num_warps=4 if block <= 1024 else 8,
-        )
-        return out
-
-    plain = layers.RMSNorm.forward
-
-    def rms_norm(self, x):
-        weight = self.weight
-        if not (x.is_cuda and x.is_contiguous() and x.shape[-weight.dim():] == weight.shape):
-            return plain(self, x)
-        return launch(x, weight.contiguous(), None, weight.numel() // x.shape[-1], 1, self.eps)
-
-    modulated = layers.LowRankAdaLN.forward
-
-    def ada_norm(self, x, cond_embed):
-        # One condition row per batch item ((B, 1, 3D)) or per position ((B, S, 3D)).
-        if not (x.is_cuda and x.is_contiguous() and x.dim() == 3 and cond_embed.dim() == 3
-                and cond_embed.shape[0] == x.shape[0] and cond_embed.shape[1] in (1, x.shape[1])
-                and cond_embed.shape[2] == 3 * x.shape[2]):
-            return modulated(self, x, cond_embed)
-        shift, scale, gate = cond_embed.chunk(3, dim=-1)
-        shift = self.shift_up(self.shift_down(silu(shift))) + shift
-        scale = self.scale_up(self.scale_down(silu(scale))) + scale
-        gate = self.gate_up(self.gate_down(silu(gate))) + gate
-        per = x.shape[1] if cond_embed.shape[1] == 1 else 1
-        return launch(x, (1.0 + scale).contiguous(), shift.contiguous(), 1, per, self.eps), torch.tanh(gate)
-
-    layers.RMSNorm.forward = rms_norm
-    layers.LowRankAdaLN.forward = ada_norm
+        return decoder
+    for conv in decoder.modules():
+        if isinstance(conv, nn.Conv1d | nn.ConvTranspose1d):
+            transposed = isinstance(conv, nn.ConvTranspose1d)
+            if (conv.groups, conv.padding_mode) != (1, "zeros") or (
+                (conv.kernel_size[0], conv.output_padding[0], conv.dilation[0]) != (2 * conv.stride[0], 0, 1)
+                if transposed
+                else conv.stride[0] != 1
+            ):
+                raise ValueError(f"no fast layer for {conv}")
+            conv.forward = functools.partial(conv_transpose1d if transposed else conv1d, conv)
+    return decoder
